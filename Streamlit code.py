@@ -583,4 +583,6 @@ st.caption(
 
 st.caption(
     "Data is automatically refreshed every 5 minutes "
-    "when the application
+    "when the application reruns, or manually using "
+    "the Refresh Data button."
+)
