@@ -20,7 +20,7 @@ st.title("📊 Stock Value by Plant")
 
 st.caption(
     "PostgreSQL | Stock overview | "
-    "Stock Value = stockQty × Price"
+    "Unique Materials | Stock Value = stockQty × Price"
 )
 
 
@@ -76,39 +76,104 @@ except Exception:
 
 # =====================================================
 # LOAD STOCK VALUE BY PLANT
+# UNIQUE MATERIALS ONLY
 # =====================================================
 
 @st.cache_data(
     ttl=CACHE_TTL,
-    show_spinner="Loading stock values from PostgreSQL..."
+    show_spinner="Calculating stock value by plant..."
 )
 def load_stock_value_by_plant():
 
-    # Calculate stock value directly in PostgreSQL.
-    #
-    # Price is stored as MONEY.
-    # Convert it to NUMERIC before multiplication.
-    #
-    # NULL prices are excluded from the SUM.
-
     query = text("""
+        WITH material_data AS (
+
+            SELECT
+                TRIM("plant") AS plant,
+
+                NULLIF(
+                    TRIM("materialNumber"),
+                    ''
+                ) AS material_number,
+
+                COALESCE(
+                    "stockQty",
+                    0
+                )::NUMERIC AS stock_qty,
+
+                "Price"::NUMERIC AS price
+
+            FROM public."Stock overview"
+
+            WHERE
+                "plant" IS NOT NULL
+                AND TRIM("plant") <> ''
+
+        ),
+
+        ranked_materials AS (
+
+            SELECT
+                plant,
+                material_number,
+                stock_qty,
+                price,
+
+                ROW_NUMBER() OVER (
+
+                    PARTITION BY
+                        plant,
+                        material_number
+
+                    ORDER BY
+                        CASE
+                            WHEN price IS NOT NULL
+                            THEN 0
+                            ELSE 1
+                        END,
+
+                        stock_qty DESC,
+
+                        price DESC NULLS LAST
+
+                ) AS row_num
+
+            FROM material_data
+
+            WHERE material_number IS NOT NULL
+
+        ),
+
+        unique_materials AS (
+
+            SELECT
+                plant,
+                material_number,
+                stock_qty,
+                price
+
+            FROM ranked_materials
+
+            WHERE row_num = 1
+
+        )
+
         SELECT
-            TRIM("plant") AS "Plant",
+            plant AS "Plant",
 
             SUM(
-                "stockQty"::NUMERIC
-                *
-                "Price"::NUMERIC
-            ) AS "Stock Value"
+                stock_qty * price
+            ) AS "Stock Value",
 
-        FROM public."Stock overview"
+            COUNT(*) AS "Unique Materials",
 
-        WHERE
-            "plant" IS NOT NULL
-            AND TRIM("plant") <> ''
+            COUNT(*) FILTER (
+                WHERE price IS NULL
+            ) AS "Missing Prices"
 
-        GROUP BY
-            TRIM("plant")
+        FROM unique_materials
+
+        GROUP BY plant
 
         ORDER BY
             "Stock Value" DESC NULLS LAST
@@ -179,6 +244,15 @@ stock_df["Stock Value"] = pd.to_numeric(
     errors="coerce"
 )
 
+stock_df["Unique Materials"] = pd.to_numeric(
+    stock_df["Unique Materials"],
+    errors="coerce"
+).fillna(0)
+
+stock_df["Missing Prices"] = pd.to_numeric(
+    stock_df["Missing Prices"],
+    errors="coerce"
+).fillna(0)
 
 stock_df["Plant"] = (
     stock_df["Plant"]
@@ -253,7 +327,11 @@ if not filtered_df.empty:
         text="Stock Value",
         color="Stock Value",
         color_continuous_scale="Blues",
-        title="Stock Value Distribution by Plant"
+        title="Stock Value Distribution by Plant",
+        custom_data=[
+            "Unique Materials",
+            "Missing Prices"
+        ]
     )
 
     fig.update_layout(
@@ -261,69 +339,4 @@ if not filtered_df.empty:
         yaxis_title="Plant",
 
         height=max(
-            450,
-            len(filtered_df) * 50
-        ),
-
-        showlegend=False,
-        coloraxis_showscale=False,
-
-        yaxis={
-            "categoryorder": "total ascending"
-        },
-
-        margin=dict(
-            l=30,
-            r=100,
-            t=60,
-            b=50
-        )
-    )
-
-    fig.update_traces(
-        texttemplate="%{x:,.2f}",
-        textposition="outside",
-        cliponaxis=False,
-
-        hovertemplate=(
-            "<b>Plant:</b> %{y}<br>"
-            "<b>Stock Value:</b> %{x:,.2f}"
-            "<extra></extra>"
-        )
-    )
-
-    fig.update_xaxes(
-        tickformat=",.0f"
-    )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
-    )
-
-else:
-
-    st.warning(
-        "No stock data available for the selected plants."
-    )
-
-
-# =====================================================
-# DASHBOARD FOOTER
-# =====================================================
-
-st.divider()
-
-st.caption(
-    'Source: PostgreSQL | public."Stock overview"'
-)
-
-st.caption(
-    "Calculation: SUM(stockQty × Price) "
-    "grouped by plant."
-)
-
-st.caption(
-    "Data is cached for 5 minutes. "
-    "Click Refresh Data to retrieve the latest values."
-)
+            
