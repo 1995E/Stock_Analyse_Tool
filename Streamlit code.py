@@ -11,16 +11,28 @@ from sqlalchemy.exc import SQLAlchemyError
 # =====================================================
 
 st.set_page_config(
-    page_title="Material Stock Dashboard",
+    page_title="Stock Value Dashboard",
     page_icon="📊",
     layout="wide"
 )
 
-st.title("📊 Material Stock Dashboard")
+st.title("📊 Stock Value by Plant")
 
 st.caption(
-    "Material stock distribution by plant | PostgreSQL"
+    "Stock Value = stockQty × Price | PostgreSQL"
 )
+
+
+# =====================================================
+# DATABASE CONFIGURATION
+# =====================================================
+
+SCHEMA_NAME = "public"
+
+# This view includes the Price column from the
+# material price database.
+# Change to "material_overview" if Price is stored there.
+TABLE_NAME = "v_material_overview_with_price"
 
 
 # =====================================================
@@ -32,7 +44,7 @@ def get_engine():
 
     database_url = st.secrets["DATABASE_URL"]
 
-    engine = create_engine(
+    return create_engine(
         database_url,
         pool_pre_ping=True,
         pool_recycle=1800,
@@ -40,8 +52,6 @@ def get_engine():
             "connect_timeout": 15
         }
     )
-
-    return engine
 
 
 try:
@@ -53,23 +63,44 @@ try:
 
     st.sidebar.success("PostgreSQL Connected")
 
-except Exception as e:
+except Exception:
 
     st.error("Unable to connect to PostgreSQL.")
     st.stop()
 
 
 # =====================================================
-# DATABASE CONFIGURATION
+# IDENTIFY DATABASE COLUMNS
 # =====================================================
 
-SCHEMA_NAME = "public"
+def normalize_column(name):
 
-TABLE_NAME = "material_overview"
+    return "".join(
+        char.lower()
+        for char in str(name)
+        if char.isalnum()
+    )
+
+
+def find_column(columns, candidates):
+
+    normalized = {
+        normalize_column(col): col
+        for col in columns
+    }
+
+    for candidate in candidates:
+
+        key = normalize_column(candidate)
+
+        if key in normalized:
+            return normalized[key]
+
+    return None
 
 
 # =====================================================
-# GET TABLE COLUMNS
+# GET DATABASE STRUCTURE
 # =====================================================
 
 @st.cache_data(ttl=300)
@@ -86,41 +117,148 @@ def get_table_columns():
 
 
 # =====================================================
-# IDENTIFY DATABASE COLUMNS
+# IDENTIFY REQUIRED FIELDS
 # =====================================================
 
-def find_column(columns, candidates):
+try:
 
-    normalized_columns = {
-        str(col).lower().replace("_", "").replace(" ", ""): col
-        for col in columns
-    }
+    columns = get_table_columns()
 
-    for candidate in candidates:
+except SQLAlchemyError:
 
-        normalized_candidate = (
-            candidate.lower()
-            .replace("_", "")
-            .replace(" ", "")
-        )
+    st.error(
+        f"Unable to access {SCHEMA_NAME}.{TABLE_NAME}."
+    )
 
-        if normalized_candidate in normalized_columns:
+    st.stop()
 
-            return normalized_columns[normalized_candidate]
 
-    return None
+plant_col = find_column(
+    columns,
+    [
+        "plant",
+        "Plant",
+        "Plant Code",
+        "plantCode",
+        "plant_code"
+    ]
+)
+
+
+stock_col = find_column(
+    columns,
+    [
+        "stockQty",
+        "Stock Qty",
+        "stock_quantity",
+        "Stock Quantity"
+    ]
+)
+
+
+price_col = find_column(
+    columns,
+    [
+        "Price",
+        "Item Price",
+        "itemPrice"
+    ]
+)
+
+
+# =====================================================
+# VALIDATE REQUIRED FIELDS
+# =====================================================
+
+missing_columns = []
+
+if plant_col is None:
+    missing_columns.append("Plant")
+
+if stock_col is None:
+    missing_columns.append("stockQty")
+
+if price_col is None:
+    missing_columns.append("Price")
+
+
+if missing_columns:
+
+    st.error(
+        "Required columns not found: "
+        + ", ".join(missing_columns)
+    )
+
+    st.info(
+        "Available columns: "
+        + ", ".join(columns)
+    )
+
+    st.stop()
 
 
 # =====================================================
 # LOAD DATA FROM POSTGRESQL
 # =====================================================
 
-@st.cache_data(ttl=300, show_spinner="Loading material stock data...")
-def load_material_data():
+@st.cache_data(
+    ttl=300,
+    show_spinner="Calculating stock value by plant..."
+)
+def load_stock_value_by_plant():
 
-    query = text("""
-        SELECT *
-        FROM public.material_overview
+    preparer = engine.dialect.identifier_preparer
+
+    safe_schema = preparer.quote(SCHEMA_NAME)
+    safe_table = preparer.quote(TABLE_NAME)
+
+    safe_plant = preparer.quote(plant_col)
+    safe_stock = preparer.quote(stock_col)
+    safe_price = preparer.quote(price_col)
+
+    # Convert numeric text fields to NUMERIC.
+    # Empty strings are treated as NULL.
+    #
+    # The multiplication and aggregation are
+    # performed directly in PostgreSQL.
+
+    query = text(f"""
+        WITH stock_data AS (
+            SELECT
+                NULLIF(
+                    TRIM({safe_plant}::TEXT),
+                    ''
+                ) AS plant,
+
+                NULLIF(
+                    TRIM({safe_stock}::TEXT),
+                    ''
+                )::NUMERIC AS stock_qty,
+
+                NULLIF(
+                    TRIM({safe_price}::TEXT),
+                    ''
+                )::NUMERIC AS price
+
+            FROM {safe_schema}.{safe_table}
+        )
+
+        SELECT
+            plant AS "Plant",
+
+            SUM(
+                COALESCE(stock_qty, 0)
+                *
+                COALESCE(price, 0)
+            ) AS "Stock Value"
+
+        FROM stock_data
+
+        WHERE plant IS NOT NULL
+
+        GROUP BY plant
+
+        ORDER BY "Stock Value" DESC
     """)
 
     with engine.connect() as conn:
@@ -139,177 +277,75 @@ def load_material_data():
 
 st.sidebar.header("Dashboard Controls")
 
+
 if st.sidebar.button(
     "🔄 Refresh Data",
     use_container_width=True
 ):
 
-    load_material_data.clear()
+    load_stock_value_by_plant.clear()
     get_table_columns.clear()
 
     st.rerun()
 
 
 # =====================================================
-# LOAD MATERIAL OVERVIEW
+# LOAD STOCK VALUE
 # =====================================================
 
 try:
 
-    df = load_material_data()
+    stock_df = load_stock_value_by_plant()
 
-except SQLAlchemyError as e:
+except SQLAlchemyError:
 
     st.error(
-        "Unable to load material_overview from PostgreSQL."
+        "Unable to calculate stock value from PostgreSQL. "
+        "Verify that stockQty and Price contain valid "
+        "numeric values."
     )
 
     st.stop()
 
 
-if df.empty:
+if stock_df.empty:
 
     st.warning(
-        "The material_overview table contains no records."
+        "No stock information available."
     )
 
     st.stop()
 
 
 # =====================================================
-# IDENTIFY REQUIRED COLUMNS
+# PREPARE DATA
 # =====================================================
 
-columns = df.columns.tolist()
+stock_df["Stock Value"] = pd.to_numeric(
+    stock_df["Stock Value"],
+    errors="coerce"
+).fillna(0)
 
 
-material_col = find_column(
-    columns,
-    [
-        "materialNumber",
-        "Material Number",
-        "Material n°",
-        "material_number",
-        "material"
-    ]
-)
-
-
-plant_col = find_column(
-    columns,
-    [
-        "Plant",
-        "Plant Code",
-        "PlantCode",
-        "plant_code",
-        "plant"
-    ]
-)
-
-
-stock_col = find_column(
-    columns,
-    [
-        "Stock Quantity",
-        "StockQuantity",
-        "stock_quantity",
-        "Stock Qty",
-        "StockQty",
-        "Unrestricted Stock",
-        "UnrestrictedStock",
-        "Available Stock",
-        "AvailableStock",
-        "Total Stock",
-        "TotalStock",
-        "Stock"
-    ]
-)
-
-
-# =====================================================
-# VALIDATE REQUIRED COLUMNS
-# =====================================================
-
-if material_col is None:
-
-    st.error(
-        "Material number column not found in material_overview."
-    )
-
-    st.stop()
-
-
-if plant_col is None:
-
-    st.error(
-        "Plant column not found in material_overview."
-    )
-
-    st.stop()
-
-
-# =====================================================
-# PREPARE MATERIAL DATA
-# =====================================================
-
-data = df.copy()
-
-data[material_col] = (
-    data[material_col]
-    .astype("string")
-    .str.strip()
-)
-
-data[plant_col] = (
-    data[plant_col]
+stock_df["Plant"] = (
+    stock_df["Plant"]
     .astype("string")
     .str.strip()
 )
 
 
-# Remove invalid records
-
-data = data.dropna(
-    subset=[
-        material_col,
-        plant_col
-    ]
-)
-
-data = data[
-    (data[material_col] != "") &
-    (data[plant_col] != "")
-].copy()
-
-
 # =====================================================
-# PREPARE STOCK QUANTITY
-# =====================================================
-
-if stock_col is not None:
-
-    data[stock_col] = pd.to_numeric(
-        data[stock_col],
-        errors="coerce"
-    ).fillna(0)
-
-else:
-
-    st.info(
-        "Stock quantity column not detected. "
-        "The dashboard will display unique material counts."
-    )
-
-
-# =====================================================
-# SIDEBAR FILTERS
+# PLANT FILTER
 # =====================================================
 
 st.sidebar.subheader("Filters")
 
 
 available_plants = sorted(
-    data[plant_col].dropna().unique().tolist()
+    stock_df["Plant"]
+    .dropna()
+    .unique()
+    .tolist()
 )
 
 
@@ -320,163 +356,47 @@ selected_plants = st.sidebar.multiselect(
 )
 
 
-material_search = st.sidebar.text_input(
-    "Search Material Number",
-    placeholder="Enter material number"
-)
-
-
-# =====================================================
-# APPLY FILTERS
-# =====================================================
-
-filtered_df = data[
-    data[plant_col].isin(selected_plants)
+filtered_df = stock_df[
+    stock_df["Plant"].isin(selected_plants)
 ].copy()
 
 
-if material_search:
-
-    filtered_df = filtered_df[
-        filtered_df[material_col]
-        .str.contains(
-            material_search,
-            case=False,
-            na=False,
-            regex=False
-        )
-    ]
-
-
 # =====================================================
-# AGGREGATE MATERIAL STOCK BY PLANT
+# SORT STOCK VALUE
 # =====================================================
 
-stock_by_plant = (
-    filtered_df
-    .groupby(plant_col)
-    .agg(
-        Unique_Materials=(
-            material_col,
-            "nunique"
-        )
-    )
-    .reset_index()
-)
-
-
-# =====================================================
-# AGGREGATE STOCK QUANTITY
-# =====================================================
-
-if stock_col is not None:
-
-    quantity_by_plant = (
-        filtered_df
-        .groupby(plant_col)[stock_col]
-        .sum()
-        .reset_index()
-    )
-
-    quantity_by_plant.columns = [
-        plant_col,
-        "Total_Stock_Quantity"
-    ]
-
-    stock_by_plant = stock_by_plant.merge(
-        quantity_by_plant,
-        on=plant_col,
-        how="left"
-    )
-
-
-# =====================================================
-# SORT RESULTS
-# =====================================================
-
-stock_by_plant = stock_by_plant.sort_values(
-    "Unique_Materials",
+filtered_df = filtered_df.sort_values(
+    "Stock Value",
     ascending=False
 )
 
 
 # =====================================================
-# DASHBOARD KPIs
-# =====================================================
-
-st.subheader("📌 Material Stock Overview")
-
-
-col1, col2, col3 = st.columns(3)
-
-
-with col1:
-
-    st.metric(
-        "Unique Materials",
-        f"{filtered_df[material_col].nunique():,}"
-    )
-
-
-with col2:
-
-    st.metric(
-        "Total Plants",
-        f"{filtered_df[plant_col].nunique():,}"
-    )
-
-
-with col3:
-
-    if stock_col is not None:
-
-        total_stock = filtered_df[stock_col].sum()
-
-        st.metric(
-            "Total Stock Quantity",
-            f"{total_stock:,.2f}"
-        )
-
-    else:
-
-        st.metric(
-            "Material Records",
-            f"{len(filtered_df):,}"
-        )
-
-
-st.divider()
-
-
-# =====================================================
 # HORIZONTAL BAR CHART
-# UNIQUE MATERIALS BY PLANT
 # =====================================================
 
-st.subheader(
-    "📊 Number of Unique Materials by Plant"
-)
+st.subheader("📊 Total Stock Value by Plant")
 
 
-if not stock_by_plant.empty:
+if not filtered_df.empty:
 
-    fig_materials = px.bar(
-        stock_by_plant,
-        x="Unique_Materials",
-        y=plant_col,
+    fig = px.bar(
+        filtered_df,
+        x="Stock Value",
+        y="Plant",
         orientation="h",
-        text="Unique_Materials",
-        color="Unique_Materials",
+        text="Stock Value",
+        color="Stock Value",
         color_continuous_scale="Blues",
-        title="Material Distribution by Plant"
+        title="Stock Value Distribution by Plant"
     )
 
-    fig_materials.update_layout(
-        xaxis_title="Number of Unique Materials",
+    fig.update_layout(
+        xaxis_title="Total Stock Value",
         yaxis_title="Plant",
         height=max(
             450,
-            len(stock_by_plant) * 40
+            len(filtered_df) * 45
         ),
         showlegend=False,
         coloraxis_showscale=False,
@@ -485,90 +405,37 @@ if not stock_by_plant.empty:
         },
         margin=dict(
             l=20,
-            r=20,
+            r=80,
             t=60,
-            b=20
+            b=40
         )
     )
 
-    fig_materials.update_traces(
+    fig.update_traces(
+        texttemplate="%{x:,.2f}",
         textposition="outside",
-        cliponaxis=False
+        cliponaxis=False,
+        hovertemplate=(
+            "<b>Plant:</b> %{y}<br>"
+            "<b>Stock Value:</b> %{x:,.2f}"
+            "<extra></extra>"
+        )
+    )
+
+    fig.update_xaxes(
+        tickformat=",.0f"
     )
 
     st.plotly_chart(
-        fig_materials,
+        fig,
         use_container_width=True
     )
 
 else:
 
     st.warning(
-        "No material data available for the selected filters."
+        "No stock data available for the selected plants."
     )
-
-
-# =====================================================
-# HORIZONTAL BAR CHART
-# TOTAL STOCK QUANTITY BY PLANT
-# =====================================================
-
-if stock_col is not None:
-
-    st.divider()
-
-    st.subheader(
-        "📊 Total Stock Quantity by Plant"
-    )
-
-    if not stock_by_plant.empty:
-
-        quantity_chart = stock_by_plant.sort_values(
-            "Total_Stock_Quantity",
-            ascending=False
-        )
-
-        fig_quantity = px.bar(
-            quantity_chart,
-            x="Total_Stock_Quantity",
-            y=plant_col,
-            orientation="h",
-            text="Total_Stock_Quantity",
-            color="Total_Stock_Quantity",
-            color_continuous_scale="Greens",
-            title="Stock Quantity Distribution by Plant"
-        )
-
-        fig_quantity.update_layout(
-            xaxis_title="Total Stock Quantity",
-            yaxis_title="Plant",
-            height=max(
-                450,
-                len(quantity_chart) * 40
-            ),
-            showlegend=False,
-            coloraxis_showscale=False,
-            yaxis={
-                "categoryorder": "total ascending"
-            },
-            margin=dict(
-                l=20,
-                r=20,
-                t=60,
-                b=20
-            )
-        )
-
-        fig_quantity.update_traces(
-            texttemplate="%{x:,.2f}",
-            textposition="outside",
-            cliponaxis=False
-        )
-
-        st.plotly_chart(
-            fig_quantity,
-            use_container_width=True
-        )
 
 
 # =====================================================
@@ -578,11 +445,16 @@ if stock_col is not None:
 st.divider()
 
 st.caption(
-    "Source: PostgreSQL | public.material_overview"
+    f"Source: PostgreSQL | "
+    f"{SCHEMA_NAME}.{TABLE_NAME}"
 )
 
 st.caption(
-    "Data is automatically refreshed every 5 minutes "
-    "when the application reruns, or manually using "
-    "the Refresh Data button."
+    "Stock Value = stockQty × Price. "
+    "Values are aggregated by plant."
+)
+
+st.caption(
+    "Data cache expires after 5 minutes. "
+    "Click Refresh Data to retrieve updated information."
 )
