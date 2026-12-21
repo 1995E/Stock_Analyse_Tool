@@ -1,21 +1,38 @@
 import streamlit as st
 import pandas as pd
-from sqlalchemy import create_engine, inspect, text
-from sqlalchemy.engine import URL
+import plotly.express as px
+
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
+
 
 # =====================================================
 # STREAMLIT CONFIGURATION
 # =====================================================
 
 st.set_page_config(
-    page_title="PostgreSQL Dashboard",
+    page_title="Stock Value Dashboard",
     page_icon="📊",
     layout="wide"
 )
 
-st.title("📊 PostgreSQL Dashboard")
-st.caption("Connected directly to PostgreSQL")
+st.title("📊 Stock Value by Plant")
+
+st.caption(
+    "PostgreSQL | Stock overview | "
+    "Stock Value = stockQty × Price"
+)
+
+
+# =====================================================
+# DATABASE CONFIGURATION
+# =====================================================
+
+SCHEMA_NAME = "public"
+TABLE_NAME = "Stock overview"
+
+CACHE_TTL = 300
+
 
 # =====================================================
 # DATABASE CONNECTION
@@ -39,6 +56,7 @@ def get_engine():
 
 
 try:
+
     engine = get_engine()
 
     with engine.connect() as conn:
@@ -46,52 +64,61 @@ try:
 
     st.sidebar.success("PostgreSQL Connected")
 
-except Exception as e:
-    st.error("Unable to connect to PostgreSQL.")
+except Exception:
+
+    st.error(
+        "Unable to connect to PostgreSQL. "
+        "Verify DATABASE_URL in Streamlit secrets."
+    )
+
     st.stop()
 
 
 # =====================================================
-# GET AVAILABLE TABLES
+# LOAD STOCK VALUE BY PLANT
 # =====================================================
 
-@st.cache_data(ttl=300)
-def get_tables():
+@st.cache_data(
+    ttl=CACHE_TTL,
+    show_spinner="Loading stock values from PostgreSQL..."
+)
+def load_stock_value_by_plant():
 
-    inspector = inspect(engine)
+    # Calculate stock value directly in PostgreSQL.
+    #
+    # Price is stored as MONEY.
+    # Convert it to NUMERIC before multiplication.
+    #
+    # NULL prices are excluded from the SUM.
 
-    tables = inspector.get_table_names(
-        schema="public"
-    )
+    query = text("""
+        SELECT
+            TRIM("plant") AS "Plant",
 
-    return sorted(tables)
+            SUM(
+                "stockQty"::NUMERIC
+                *
+                "Price"::NUMERIC
+            ) AS "Stock Value"
 
+        FROM public."Stock overview"
 
-# =====================================================
-# LOAD DATA FROM POSTGRESQL
-# =====================================================
+        WHERE
+            "plant" IS NOT NULL
+            AND TRIM("plant") <> ''
 
-@st.cache_data(ttl=300)
-def load_data(table_name, limit):
+        GROUP BY
+            TRIM("plant")
 
-    # Table names come from SQLAlchemy's inspector.
-    # Quote identifiers safely using the SQL dialect.
-    preparer = engine.dialect.identifier_preparer
-
-    safe_table = preparer.quote(table_name)
-    safe_schema = preparer.quote("public")
-
-    query = text(
-        f"SELECT * FROM {safe_schema}.{safe_table} "
-        "LIMIT :limit"
-    )
+        ORDER BY
+            "Stock Value" DESC NULLS LAST
+    """)
 
     with engine.connect() as conn:
 
         df = pd.read_sql_query(
             query,
-            conn,
-            params={"limit": limit}
+            conn
         )
 
     return df
@@ -101,148 +128,202 @@ def load_data(table_name, limit):
 # SIDEBAR
 # =====================================================
 
-st.sidebar.header("Database Navigation")
+st.sidebar.header("Dashboard Controls")
 
-try:
-    tables = get_tables()
 
-except SQLAlchemyError as e:
-    st.error("Unable to retrieve database tables.")
-    st.stop()
+if st.sidebar.button(
+    "🔄 Refresh Data",
+    use_container_width=True
+):
 
-if not tables:
-    st.warning("No tables found in PostgreSQL.")
-    st.stop()
-
-selected_table = st.sidebar.selectbox(
-    "Select PostgreSQL Table",
-    tables
-)
-
-row_limit = st.sidebar.number_input(
-    "Maximum Rows",
-    min_value=100,
-    max_value=100000,
-    value=5000,
-    step=1000
-)
-
-if st.sidebar.button("Refresh Data"):
-
-    load_data.clear()
-    get_tables.clear()
+    load_stock_value_by_plant.clear()
 
     st.rerun()
 
 
 # =====================================================
-# LOAD SELECTED TABLE
+# LOAD DATA
 # =====================================================
 
 try:
 
-    df = load_data(
-        selected_table,
-        int(row_limit)
+    stock_df = load_stock_value_by_plant()
+
+except SQLAlchemyError as e:
+
+    st.error(
+        "Unable to retrieve stock values from "
+        'public."Stock overview".'
     )
 
-except SQLAlchemyError:
+    st.exception(e)
 
-    st.error("Unable to load data from PostgreSQL.")
+    st.stop()
+
+
+if stock_df.empty:
+
+    st.warning(
+        "No stock records found in the database."
+    )
+
     st.stop()
 
 
 # =====================================================
-# DASHBOARD KPI
+# PREPARE DATA
 # =====================================================
 
-st.subheader(f"Table: {selected_table}")
-
-col1, col2, col3 = st.columns(3)
-
-with col1:
-    st.metric(
-        "Loaded Records",
-        f"{len(df):,}"
-    )
-
-with col2:
-    st.metric(
-        "Columns",
-        len(df.columns)
-    )
-
-with col3:
-    st.metric(
-        "Missing Values",
-        int(df.isna().sum().sum())
-    )
-
-
-# =====================================================
-# DATA FILTERING
-# =====================================================
-
-st.subheader("Data Filters")
-
-filtered_df = df.copy()
-
-search_text = st.text_input(
-    "Search across all columns"
+stock_df["Stock Value"] = pd.to_numeric(
+    stock_df["Stock Value"],
+    errors="coerce"
 )
 
-if search_text:
 
-    mask = filtered_df.astype(str).apply(
-        lambda col: col.str.contains(
-            search_text,
-            case=False,
-            na=False,
-            regex=False
+stock_df["Plant"] = (
+    stock_df["Plant"]
+    .astype("string")
+    .str.strip()
+)
+
+
+# =====================================================
+# PLANT FILTER
+# =====================================================
+
+st.sidebar.subheader("Filters")
+
+
+available_plants = sorted(
+    stock_df["Plant"]
+    .dropna()
+    .unique()
+    .tolist()
+)
+
+
+selected_plants = st.sidebar.multiselect(
+    "Select Plant",
+    options=available_plants,
+    default=available_plants
+)
+
+
+filtered_df = stock_df[
+    stock_df["Plant"].isin(selected_plants)
+].copy()
+
+
+# =====================================================
+# HANDLE NULL STOCK VALUES
+# =====================================================
+
+filtered_df["Stock Value"] = (
+    filtered_df["Stock Value"]
+    .fillna(0)
+)
+
+
+# =====================================================
+# SORT STOCK VALUES
+# =====================================================
+
+filtered_df = filtered_df.sort_values(
+    "Stock Value",
+    ascending=False
+)
+
+
+# =====================================================
+# HORIZONTAL BAR CHART
+# =====================================================
+
+st.subheader(
+    "📊 Total Stock Value by Plant"
+)
+
+
+if not filtered_df.empty:
+
+    fig = px.bar(
+        filtered_df,
+        x="Stock Value",
+        y="Plant",
+        orientation="h",
+        text="Stock Value",
+        color="Stock Value",
+        color_continuous_scale="Blues",
+        title="Stock Value Distribution by Plant"
+    )
+
+    fig.update_layout(
+        xaxis_title="Total Stock Value",
+        yaxis_title="Plant",
+
+        height=max(
+            450,
+            len(filtered_df) * 50
+        ),
+
+        showlegend=False,
+        coloraxis_showscale=False,
+
+        yaxis={
+            "categoryorder": "total ascending"
+        },
+
+        margin=dict(
+            l=30,
+            r=100,
+            t=60,
+            b=50
         )
-    ).any(axis=1)
-
-    filtered_df = filtered_df[mask]
-
-
-# =====================================================
-# DATA PREVIEW
-# =====================================================
-
-st.subheader("Database Records")
-
-st.dataframe(
-    filtered_df,
-    use_container_width=True,
-    hide_index=True
-)
-
-
-# =====================================================
-# BASIC CHART
-# =====================================================
-
-st.subheader("Data Visualization")
-
-numeric_columns = filtered_df.select_dtypes(
-    include="number"
-).columns.tolist()
-
-if numeric_columns:
-
-    selected_metric = st.selectbox(
-        "Select Numeric Column",
-        numeric_columns
     )
 
-    chart_data = filtered_df[
-        [selected_metric]
-    ].reset_index(drop=True)
+    fig.update_traces(
+        texttemplate="%{x:,.2f}",
+        textposition="outside",
+        cliponaxis=False,
 
-    st.line_chart(chart_data)
+        hovertemplate=(
+            "<b>Plant:</b> %{y}<br>"
+            "<b>Stock Value:</b> %{x:,.2f}"
+            "<extra></extra>"
+        )
+    )
+
+    fig.update_xaxes(
+        tickformat=",.0f"
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
 
 else:
 
-    st.info(
-        "No numeric columns available for visualization."
+    st.warning(
+        "No stock data available for the selected plants."
     )
+
+
+# =====================================================
+# DASHBOARD FOOTER
+# =====================================================
+
+st.divider()
+
+st.caption(
+    'Source: PostgreSQL | public."Stock overview"'
+)
+
+st.caption(
+    "Calculation: SUM(stockQty × Price) "
+    "grouped by plant."
+)
+
+st.caption(
+    "Data is cached for 5 minutes. "
+    "Click Refresh Data to retrieve the latest values."
+)
