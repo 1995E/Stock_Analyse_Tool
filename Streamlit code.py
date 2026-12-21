@@ -338,5 +338,5 @@ if not filtered_df.empty:
         xaxis_title="Total Stock Value",
         yaxis_title="Plant",
 
-    )
+        height=max(
             
