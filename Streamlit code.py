@@ -11,16 +11,16 @@ from sqlalchemy.exc import SQLAlchemyError
 # =====================================================
 
 st.set_page_config(
-    page_title="Stock Value Dashboard",
+    page_title="Material Distribution Dashboard",
     page_icon="📊",
     layout="wide"
 )
 
-st.title("📊 Stock Value by Plant")
+st.title("📊 Unique Materials by Plant")
 
 st.caption(
     "PostgreSQL | Stock overview | "
-    "Unique Materials | Stock Value Analysis"
+    "Distinct Material Numbers by Plant"
 )
 
 
@@ -73,131 +73,47 @@ except Exception:
 
 
 # =====================================================
-# PLANT CONFIGURATION
-# BASED ON EXCEL REPORT
-# =====================================================
-
-PLANT_ORDER = [
-    "GIRASSOL",
-    "DALIA",
-    "CLOV",
-    "PAZFLOR",
-    "BLOC17-STOCKS TIERS",
-    "CHEMICAL AND OCTG",
-    "BLOC32-YARD CHIMIQUE AND OCTG",
-    "TEPA (BLOC 32) KAOMBO",
-    "TEPA (Block 17/06)",
-    "BLOC32-STOCKS TIERS",
-    "GENERAL DIVISION",
-    "BLOC17/06-STOCKS TIERS",
-    "BLOC20-STOCKS TIERS",
-    "BLOC25-STOCKS TIERS",
-    "BLOC40-STOCKS TIERS",
-    "BLOC 48 - BASE",
-    "BLOC 25 - BASE",
-    "BLOC 40 - BASE",
-    "BLOC 20 - BASE"
-]
-
-
-# =====================================================
-# LOAD STOCK VALUE FROM POSTGRESQL
-# UNIQUE MATERIALS PER PLANT
+# LOAD UNIQUE MATERIALS BY PLANT
 # =====================================================
 
 @st.cache_data(
     ttl=CACHE_TTL,
-    show_spinner="Loading stock valuation..."
+    show_spinner="Counting unique materials by plant..."
 )
-def load_stock_value():
+def load_unique_materials():
 
     query = text("""
-        WITH material_data AS (
+        SELECT
+            TRIM("plant") AS "Plant",
 
-            SELECT
-                TRIM("plant") AS plant,
-
-                NULLIF(
+            COUNT(
+                DISTINCT NULLIF(
                     TRIM("materialNumber"),
                     ''
-                ) AS material_number,
+                )
+            ) AS "Unique Materials"
 
-                "Stock value"::NUMERIC AS stock_value,
+        FROM public."Stock overview"
 
-                COALESCE(
-                    "stockQty",
-                    0
-                ) AS stock_qty
+        WHERE
+            "plant" IS NOT NULL
+            AND TRIM("plant") <> ''
 
-            FROM public."Stock overview"
+        GROUP BY
+            TRIM("plant")
 
-            WHERE
-                "plant" IS NOT NULL
-                AND TRIM("plant") <> ''
-
-        ),
-
-        ranked_materials AS (
-
-            SELECT
-                plant,
-                material_number,
-                stock_value,
-                stock_qty,
-
-                ROW_NUMBER() OVER (
-
-                    PARTITION BY
-                        plant,
-                        material_number
-
-                    ORDER BY
-                        stock_value DESC NULLS LAST,
-                        stock_qty DESC
-
-                ) AS row_num
-
-            FROM material_data
-
-            WHERE material_number IS NOT NULL
-
-        ),
-
-        unique_materials AS (
-
-            SELECT
-                plant,
-                material_number,
-                stock_value
-
-            FROM ranked_materials
-
-            WHERE row_num = 1
-
-        )
-
-        SELECT
-            plant AS "Plant",
-
-            SUM(
-                COALESCE(stock_value, 0)
-            ) AS "Stock Value",
-
-            COUNT(*) AS "Unique Materials"
-
-        FROM unique_materials
-
-        GROUP BY plant
-
-        ORDER BY "Stock Value" DESC
+        ORDER BY
+            "Unique Materials" DESC
     """)
 
     with engine.connect() as conn:
 
-        return pd.read_sql_query(
+        df = pd.read_sql_query(
             query,
             conn
         )
+
+    return df
 
 
 # =====================================================
@@ -212,23 +128,24 @@ if st.sidebar.button(
     use_container_width=True
 ):
 
-    load_stock_value.clear()
+    load_unique_materials.clear()
 
     st.rerun()
 
 
 # =====================================================
-# LOAD DATABASE INFORMATION
+# LOAD DATA
 # =====================================================
 
 try:
 
-    df = load_stock_value()
+    df = load_unique_materials()
 
 except SQLAlchemyError as e:
 
     st.error(
-        "Unable to load stock valuation from PostgreSQL."
+        "Unable to retrieve unique materials "
+        'from public."Stock overview".'
     )
 
     st.exception(e)
@@ -239,7 +156,7 @@ except SQLAlchemyError as e:
 if df.empty:
 
     st.warning(
-        "No stock valuation information available."
+        "No material information available."
     )
 
     st.stop()
@@ -256,16 +173,10 @@ df["Plant"] = (
 )
 
 
-df["Stock Value"] = pd.to_numeric(
-    df["Stock Value"],
-    errors="coerce"
-).fillna(0)
-
-
 df["Unique Materials"] = pd.to_numeric(
     df["Unique Materials"],
     errors="coerce"
-).fillna(0)
+).fillna(0).astype(int)
 
 
 # =====================================================
@@ -296,11 +207,11 @@ filtered_df = df[
 
 
 # =====================================================
-# SORT BY STOCK VALUE
+# SORT RESULTS
 # =====================================================
 
 filtered_df = filtered_df.sort_values(
-    "Stock Value",
+    "Unique Materials",
     ascending=False
 )
 
@@ -309,23 +220,21 @@ filtered_df = filtered_df.sort_values(
 # DASHBOARD KPIs
 # =====================================================
 
-total_stock_value = filtered_df["Stock Value"].sum()
+total_material_plant_combinations = (
+    filtered_df["Unique Materials"].sum()
+)
 
 total_plants = filtered_df["Plant"].nunique()
 
-total_unique_materials = filtered_df[
-    "Unique Materials"
-].sum()
 
-
-col1, col2, col3 = st.columns(3)
+col1, col2 = st.columns(2)
 
 
 with col1:
 
     st.metric(
-        "Total Stock Value",
-        f"$ {total_stock_value:,.2f}"
+        "Total Material-Plant Combinations",
+        f"{total_material_plant_combinations:,}"
     )
 
 
@@ -337,23 +246,16 @@ with col2:
     )
 
 
-with col3:
-
-    st.metric(
-        "Material-Plant Combinations",
-        f"{total_unique_materials:,.0f}"
-    )
-
-
 st.divider()
 
 
 # =====================================================
 # HORIZONTAL BAR CHART
+# UNIQUE MATERIALS BY PLANT
 # =====================================================
 
 st.subheader(
-    "📊 Stock Value Distribution by Plant"
+    "📊 Number of Unique Materials by Plant"
 )
 
 
@@ -361,21 +263,17 @@ if not filtered_df.empty:
 
     fig = px.bar(
         filtered_df,
-        x="Stock Value",
+        x="Unique Materials",
         y="Plant",
         orientation="h",
-        text="Stock Value",
-        color="Stock Value",
+        text="Unique Materials",
+        color="Unique Materials",
         color_continuous_scale="Blues",
-        custom_data=[
-            "Unique Materials"
-        ]
+        title="Material Distribution by Plant"
     )
 
     fig.update_layout(
-        title="Total Stock Value by Plant",
-
-        xaxis_title="Stock Value (USD)",
+        xaxis_title="Number of Unique Materials",
         yaxis_title=None,
 
         height=max(
@@ -392,28 +290,25 @@ if not filtered_df.empty:
 
         margin=dict(
             l=40,
-            r=150,
+            r=120,
             t=60,
             b=50
         )
     )
 
     fig.update_traces(
-        texttemplate="$ %{x:,.2f}",
+        texttemplate="%{x:,.0f}",
         textposition="outside",
         cliponaxis=False,
 
         hovertemplate=(
             "<b>Plant:</b> %{y}<br>"
-            "<b>Stock Value:</b> $ %{x:,.2f}<br>"
-            "<b>Unique Materials:</b> "
-            "%{customdata[0]:,.0f}"
+            "<b>Unique Materials:</b> %{x:,.0f}"
             "<extra></extra>"
         )
     )
 
     fig.update_xaxes(
-        tickprefix="$ ",
         tickformat=",.0f",
         showgrid=True
     )
@@ -426,7 +321,7 @@ if not filtered_df.empty:
 else:
 
     st.warning(
-        "No stock information available "
+        "No material data available "
         "for the selected plants."
     )
 
@@ -442,11 +337,16 @@ st.caption(
 )
 
 st.caption(
-    "Calculation: SUM(Stock value), "
-    "considering each materialNumber once per plant."
+    'Calculation: COUNT(DISTINCT "materialNumber") '
+    "grouped by plant."
+)
+
+st.caption(
+    "Each material is counted once per plant. "
+    "The same material may be counted in multiple plants."
 )
 
 st.caption(
     "Data is cached for 5 minutes. "
-    "Click Refresh Data to retrieve updated values."
+    "Click Refresh Data to retrieve updated information."
 )
