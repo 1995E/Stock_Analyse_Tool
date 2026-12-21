@@ -335,8 +335,25 @@ if not filtered_df.empty:
     )
 
     fig.update_layout(
-        xaxis_title="Total Stock Value",
-        yaxis_title="Plant",
+    xaxis_title="Total Stock Value",
+    yaxis_title="Plant",
 
-        height=max(
-            
+    height=max(
+        450,
+        len(filtered_df) * 50
+    ),
+
+    showlegend=False,
+    coloraxis_showscale=False,
+
+    yaxis={
+        "categoryorder": "total ascending"
+    },
+
+    margin=dict(
+        l=30,
+        r=110,
+        t=60,
+        b=50
+    )
+)
